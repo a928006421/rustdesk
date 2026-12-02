@@ -49,6 +49,10 @@ def patch_file(rel_path: str, replacements: list[tuple[str, str]]) -> None:
 
 
 def main() -> None:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     print(
         f"Applying FUU custom patches: app={APP_DISPLAY_NAME} ({APP_INTERNAL_NAME}), "
         f"id={ID_SERVER}, relay={RELAY_SERVER}, default_fps={DEFAULT_FPS}, max_fps={MAX_FPS}"
@@ -472,7 +476,7 @@ def main() -> None:
                 "                    Expanded(\n"
                 "                      flex: 3,\n"
                 "                      child: Slider(\n"
-                "                        value: fpsValue.value.clamp(kMinFps, kMaxFps),\n"
+                "                        value: fpsValue.value.clamp(kMinFps, kMaxFps).toDouble(),\n"
                 "                        min: kMinFps,\n"
                 "                        max: kMaxFps,\n"
                 "                        divisions: (kMaxFps - kMinFps).round(),\n"
