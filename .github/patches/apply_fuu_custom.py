@@ -19,7 +19,7 @@ PUBLIC_KEY = os.environ.get(
 ).strip()
 DEFAULT_FPS = int(os.environ.get("FUU_DEFAULT_FPS", "120"))
 MAX_FPS = int(os.environ.get("FUU_MAX_FPS", "144"))
-INIT_FPS = min(60, DEFAULT_FPS)
+INIT_FPS = DEFAULT_FPS
 
 
 def patch_file(rel_path: str, replacements: list[tuple[str, str]]) -> None:
@@ -325,7 +325,7 @@ def main() -> None:
         ],
     )
 
-    # 5. src/client.rs: default quality 100%, default custom_fps 120, no 30 FPS public-server cap
+    # 5. src/client.rs: default quality 100%, always send custom_fps (default 120, up to 144) in ALL quality modes
     patch_file(
         "src/client.rs",
         [
@@ -348,7 +348,8 @@ def main() -> None:
                 "                }\n"
                 "                msg.custom_fps = custom_fps;\n"
                 "                *self.custom_fps.lock().unwrap() = Some(custom_fps as _);\n"
-                "            }",
+                "            }\n"
+                "        }",
                 "            let quality = if config.custom_image_quality.is_empty() {\n"
                 "                100\n"
                 "            } else {\n"
@@ -359,17 +360,71 @@ def main() -> None:
                 "                quality\n"
                 "            };\n"
                 "            msg.custom_image_quality = quality << 8;\n"
-                '            #[cfg(feature = "flutter")]\n'
-                "            {\n"
-                f'                let custom_fps = self\n'
-                f'                    .options\n'
-                f'                    .get("custom-fps")\n'
-                f'                    .and_then(|v| v.parse::<i32>().ok())\n'
-                f'                    .unwrap_or({DEFAULT_FPS})\n'
-                f'                    .clamp(5, {MAX_FPS});\n'
-                "                msg.custom_fps = custom_fps;\n"
-                "                *self.custom_fps.lock().unwrap() = Some(custom_fps as _);\n"
-                "            }",
+                "        }\n"
+                '        #[cfg(feature = "flutter")]\n'
+                "        {\n"
+                "            let custom_fps = self\n"
+                "                .options\n"
+                '                .get("custom-fps")\n'
+                "                .and_then(|v| v.parse::<f64>().ok().map(|f| f.round() as i32))\n"
+                f"                .unwrap_or({DEFAULT_FPS})\n"
+                f"                .clamp(5, {MAX_FPS});\n"
+                "            msg.custom_fps = custom_fps;\n"
+                "            *self.custom_fps.lock().unwrap() = Some(custom_fps as _);\n"
+                "        }",
+            ),
+        ],
+    )
+
+    # 5b. src/client/io_loop.rs: CRITICAL FIX! Upstream clamped custom_fps > 120 or None right back down to 30 FPS every second!
+    patch_file(
+        "src/client/io_loop.rs",
+        [
+            (
+                "        let mut custom_fps = custom_fps.unwrap_or(30);\n"
+                "        if custom_fps < 5 || custom_fps > 120 {\n"
+                "            custom_fps = 30;\n"
+                "        }",
+                f"        let mut custom_fps = custom_fps.unwrap_or({DEFAULT_FPS});\n"
+                f"        if custom_fps < 5 || custom_fps > {MAX_FPS} {{\n"
+                f"            custom_fps = {DEFAULT_FPS};\n"
+                "        }",
+            ),
+            (
+                "        let mut limited_fps = if direct {\n"
+                "            min_decode_fps * 9 / 10 // 30 got 27\n"
+                "        } else {\n"
+                "            min_decode_fps * 4 / 5 // 30 got 24\n"
+                "        };",
+                "        let mut limited_fps = if direct {\n"
+                "            min_decode_fps\n"
+                "        } else {\n"
+                "            min_decode_fps * 9 / 10\n"
+                "        };",
+            ),
+        ],
+    )
+
+    # 5c. src/ui_session_interface.rs: prevent non-custom quality presets from downgrading FPS to 30
+    patch_file(
+        "src/ui_session_interface.rs",
+        [
+            (
+                "        if value != \"custom\" {\n"
+                "            let custom_fps = *self.lc.read().unwrap().custom_fps.lock().unwrap();\n"
+                "            if custom_fps.unwrap_or(30) != 30 {\n"
+                "                // non custom quality use 30 fps\n"
+                "                let msg = self.lc.write().unwrap().set_custom_fps(30, false);\n"
+                "                self.send(Data::Message(msg));\n"
+                "            }\n"
+                "        }",
+                "        if value != \"custom\" {\n"
+                "            let custom_fps = *self.lc.read().unwrap().custom_fps.lock().unwrap();\n"
+                "            if custom_fps.is_none() {\n"
+                f"                let msg = self.lc.write().unwrap().set_custom_fps({DEFAULT_FPS}, false);\n"
+                "                self.send(Data::Message(msg));\n"
+                "            }\n"
+                "        }",
             ),
         ],
     )
@@ -526,10 +581,60 @@ def main() -> None:
                 "              ],\n"
                 "            )),",
             ),
+            (
+                "      setQuality: isQuanlityFixed\n"
+                "          ? null\n"
+                "          : (v) {\n"
+                "              bind.mainSetUserDefaultOption(\n"
+                "                  key: qualityKey, value: v.toString());\n"
+                "            },\n"
+                "      setFps: isFpsFixed\n"
+                "          ? null\n"
+                "          : (v) {\n"
+                "              bind.mainSetUserDefaultOption(key: fpsKey, value: v.toString());\n"
+                "            },",
+                "      setQuality: isQuanlityFixed\n"
+                "          ? null\n"
+                "          : (v) {\n"
+                "              bind.mainSetUserDefaultOption(\n"
+                "                  key: qualityKey, value: v.round().toString());\n"
+                "            },\n"
+                "      setFps: isFpsFixed\n"
+                "          ? null\n"
+                "          : (v) {\n"
+                "              bind.mainSetUserDefaultOption(\n"
+                "                  key: fpsKey, value: v.round().toString());\n"
+                "            },",
+            ),
         ],
     )
 
-    # 9. flutter/windows/runner/Runner.rc: clean ASCII metadata for rc.exe
+    # 9. libs/scrap/src/common/vram.rs & hwcodec.rs: raise NVENC/AMF/QSV CBR rate-control base framerate from 30 -> 60
+    #    (keeps H.264 Level 5.2 compatibility across all GPUs/4K while halving 120-144 FPS bitrate overshoot)
+    patch_file(
+        "libs/scrap/src/common/vram.rs",
+        [
+            (
+                "                        kbitrate: bitrate as _,\n"
+                "                        framerate: 30,\n"
+                "                        gop,",
+                "                        kbitrate: bitrate as _,\n"
+                "                        framerate: 60,\n"
+                "                        gop,",
+            ),
+        ],
+    )
+    patch_file(
+        "libs/scrap/src/common/hwcodec.rs",
+        [
+            (
+                "pub const DEFAULT_FPS: i32 = 30;",
+                "pub const DEFAULT_FPS: i32 = 60;",
+            ),
+        ],
+    )
+
+    # 10. flutter/windows/runner/Runner.rc: clean ASCII metadata for rc.exe
     patch_file(
         "flutter/windows/runner/Runner.rc",
         [
