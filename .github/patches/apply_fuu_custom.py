@@ -562,7 +562,7 @@ def main() -> None:
         "src/ui_session_interface.rs",
         [
             (
-                "        if value != "custom" {\n"
+                "        if value != \"custom\" {\n"
                 "            let custom_fps = *self.lc.read().unwrap().custom_fps.lock().unwrap();\n"
                 "            if custom_fps.unwrap_or(30) != 30 {\n"
                 "                // non custom quality use 30 fps\n"
@@ -570,7 +570,7 @@ def main() -> None:
                 "                self.send(Data::Message(msg));\n"
                 "            }\n"
                 "        }",
-                "        if value != "custom" {\n"
+                "        if value != \"custom\" {\n"
                 "            let custom_fps = *self.lc.read().unwrap().custom_fps.lock().unwrap();\n"
                 "            if custom_fps.is_none() {\n"
                 f"                let msg = self.lc.write().unwrap().set_custom_fps({DEFAULT_FPS}, false);\n"
@@ -586,9 +586,9 @@ def main() -> None:
         "src/flutter.rs",
         [
             (
-                "pub unsafe extern "C" fn get_rustdesk_app_name(buffer: *mut u16, length: i32) -> i32 {\n"
+                "pub unsafe extern \"C\" fn get_rustdesk_app_name(buffer: *mut u16, length: i32) -> i32 {\n"
                 "    let name = crate::platform::wide_string(&crate::get_app_name());",
-                "pub unsafe extern "C" fn get_rustdesk_app_name(buffer: *mut u16, length: i32) -> i32 {\n"
+                "pub unsafe extern \"C\" fn get_rustdesk_app_name(buffer: *mut u16, length: i32) -> i32 {\n"
                 f'    let name = crate::platform::wide_string("{APP_DISPLAY_NAME}");',
             ),
         ],
