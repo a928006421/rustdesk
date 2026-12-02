@@ -19,7 +19,7 @@ PUBLIC_KEY = os.environ.get(
 ).strip()
 DEFAULT_FPS = int(os.environ.get("FUU_DEFAULT_FPS", "120"))
 MAX_FPS = int(os.environ.get("FUU_MAX_FPS", "144"))
-INIT_FPS = DEFAULT_FPS
+INIT_FPS = MAX_FPS
 
 
 def patch_file(rel_path: str, replacements: list[tuple[str, str]]) -> None:
@@ -142,8 +142,12 @@ def main() -> None:
     )
 
     # 4. src/server/video_service.rs:
-    #    - Fix BUG #1: Windows 15.625ms scheduler tick (add WinTimerGuard timeBeginPeriod(1) + hybrid sleep/spin pacing)
-    #    - Fix BUG #2: Remove per-frame #[tokio::main] runtime creation inside VideoFrameController::try_wait_next
+    #    Port CrossDesk's 144 FPS Windows capture & pacing architecture:
+    #    - CrossDeskFramePacer: Windows 10/11 CreateWaitableTimerExW(CREATE_WAITABLE_TIMER_HIGH_RESOLUTION)
+    #      + drift-free deadline accumulator (with timeBeginPeriod(1) fallback)
+    #    - Persistent tokio Runtime inside VideoFrameController (no per-frame runtime creation)
+    #    - Non-blocking AcquireNextFrame(0) after first frame (like CrossDesk screen_capturer_dxgi.cpp)
+    #    - Fix fatal 24ms GDI fallback suicide (try_gdi > 3 killed DXGI + NVENC VRAM in 24ms at 120/144 FPS!)
     patch_file(
         "src/server/video_service.rs",
         [
@@ -188,6 +192,118 @@ def main() -> None:
                 "        }\n"
                 "        unsafe {\n"
                 "            timeEndPeriod(1);\n"
+                "        }\n"
+                "    }\n"
+                "}\n"
+                "\n"
+                "#[cfg(windows)]\n"
+                "struct CrossDeskFramePacer {\n"
+                "    timer: *mut std::ffi::c_void,\n"
+                "    deadline: Option<time::Instant>,\n"
+                "    _timer_guard: WinTimerGuard,\n"
+                "}\n"
+                "\n"
+                "#[cfg(windows)]\n"
+                "impl CrossDeskFramePacer {\n"
+                "    fn new() -> Self {\n"
+                '        #[link(name = "kernel32")]\n'
+                '        extern "system" {\n'
+                "            fn CreateWaitableTimerExW(\n"
+                "                lpTimerAttributes: *mut std::ffi::c_void,\n"
+                "                lpTimerName: *const u16,\n"
+                "                dwFlags: u32,\n"
+                "                dwDesiredAccess: u32,\n"
+                "            ) -> *mut std::ffi::c_void;\n"
+                "            fn CreateWaitableTimerW(\n"
+                "                lpTimerAttributes: *mut std::ffi::c_void,\n"
+                "                bManualReset: i32,\n"
+                "                lpTimerName: *const u16,\n"
+                "            ) -> *mut std::ffi::c_void;\n"
+                "        }\n"
+                "        const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;\n"
+                "        const TIMER_ALL_ACCESS: u32 = 0x001F_0003;\n"
+                "        let timer = unsafe {\n"
+                "            let h = CreateWaitableTimerExW(\n"
+                "                std::ptr::null_mut(),\n"
+                "                std::ptr::null(),\n"
+                "                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,\n"
+                "                TIMER_ALL_ACCESS,\n"
+                "            );\n"
+                "            if !h.is_null() {\n"
+                "                h\n"
+                "            } else {\n"
+                "                CreateWaitableTimerW(std::ptr::null_mut(), 0, std::ptr::null())\n"
+                "            }\n"
+                "        };\n"
+                "        Self {\n"
+                "            timer,\n"
+                "            deadline: None,\n"
+                "            _timer_guard: WinTimerGuard::new(),\n"
+                "        }\n"
+                "    }\n"
+                "\n"
+                "    fn wait(&mut self, frame_started: time::Instant, spf: Duration) {\n"
+                '        #[link(name = "kernel32")]\n'
+                '        extern "system" {\n'
+                "            fn SetWaitableTimer(\n"
+                "                hTimer: *mut std::ffi::c_void,\n"
+                "                lpDueTime: *const i64,\n"
+                "                lPeriod: i32,\n"
+                "                pfnCompletionRoutine: *const std::ffi::c_void,\n"
+                "                lpArgToCompletionRoutine: *mut std::ffi::c_void,\n"
+                "                fResume: i32,\n"
+                "            ) -> i32;\n"
+                "            fn WaitForSingleObject(hHandle: *mut std::ffi::c_void, dwMilliseconds: u32) -> u32;\n"
+                "        }\n"
+                "        let now = time::Instant::now();\n"
+                "        let deadline = match self.deadline {\n"
+                "            Some(prev) if frame_started < prev + spf => prev + spf,\n"
+                "            _ => frame_started + spf,\n"
+                "        };\n"
+                "        if deadline <= now {\n"
+                "            self.deadline = Some(now);\n"
+                "            return;\n"
+                "        }\n"
+                "        self.deadline = Some(deadline);\n"
+                "        let remaining = deadline - now;\n"
+                "        if !self.timer.is_null() {\n"
+                "            let ticks_100ns = (remaining.as_nanos() / 100).max(1) as i64;\n"
+                "            let due_time: i64 = -ticks_100ns;\n"
+                "            let waited = unsafe {\n"
+                "                SetWaitableTimer(\n"
+                "                    self.timer,\n"
+                "                    &due_time,\n"
+                "                    0,\n"
+                "                    std::ptr::null(),\n"
+                "                    std::ptr::null_mut(),\n"
+                "                    0,\n"
+                "                ) != 0\n"
+                "                    && WaitForSingleObject(self.timer, 0xFFFF_FFFF) == 0\n"
+                "            };\n"
+                "            if waited {\n"
+                "                return;\n"
+                "            }\n"
+                "        }\n"
+                "        if remaining > Duration::from_millis(2) {\n"
+                "            std::thread::sleep(remaining - Duration::from_millis(1));\n"
+                "        }\n"
+                "        while time::Instant::now() < deadline {\n"
+                "            std::hint::spin_loop();\n"
+                "        }\n"
+                "    }\n"
+                "}\n"
+                "\n"
+                "#[cfg(windows)]\n"
+                "impl Drop for CrossDeskFramePacer {\n"
+                "    fn drop(&mut self) {\n"
+                "        if !self.timer.is_null() {\n"
+                '            #[link(name = "kernel32")]\n'
+                '            extern "system" {\n'
+                "                fn CloseHandle(hObject: *mut std::ffi::c_void) -> i32;\n"
+                "            }\n"
+                "            unsafe {\n"
+                "                CloseHandle(self.timer);\n"
+                "            }\n"
                 "        }\n"
                 "    }\n"
                 "}\n"
@@ -304,22 +420,58 @@ def main() -> None:
                 "    let mut _raii = Raii::new(vs.idx, vs.sp.name());",
                 "fn run(vs: VideoService) -> ResultType<()> {\n"
                 "    #[cfg(windows)]\n"
-                "    let _win_timer_guard = WinTimerGuard::new();\n"
+                "    let mut frame_pacer = CrossDeskFramePacer::new();\n"
                 "    let mut _raii = Raii::new(vs.idx, vs.sp.name());",
+            ),
+            (
+                "    #[cfg(windows)]\n"
+                "    let mut try_gdi = 1;",
+                "    #[cfg(windows)]\n"
+                "    let mut try_gdi = 1;\n"
+                "    #[cfg(windows)]\n"
+                "    let dxgi_first_frame_started = Instant::now();",
+            ),
+            (
+                "        let res = match c.frame(spf) {",
+                "        #[cfg(windows)]\n"
+                "        let capture_timeout = if c.is_gdi() || try_gdi == 0 {\n"
+                "            Duration::ZERO\n"
+                "        } else {\n"
+                "            Duration::from_millis(50)\n"
+                "        };\n"
+                "        #[cfg(not(windows))]\n"
+                "        let capture_timeout = spf;\n"
+                "        let res = match c.frame(capture_timeout) {",
+            ),
+            (
+                "                    if try_gdi > 0 && !c.is_gdi() {\n"
+                "                        if try_gdi > 3 {\n"
+                "                            c.set_gdi();\n"
+                "                            try_gdi = 0;\n"
+                '                            log::info!("No image, fall back to gdi");\n'
+                "                        }\n"
+                "                        try_gdi += 1;\n"
+                "                    }",
+                "                    if try_gdi > 0 && !c.is_gdi() {\n"
+                "                        if dxgi_first_frame_started.elapsed() >= Duration::from_secs(5) {\n"
+                "                            c.set_gdi();\n"
+                "                            try_gdi = 0;\n"
+                '                            log::info!("No image for 5s, fall back to gdi");\n'
+                "                        }\n"
+                "                    }",
             ),
             (
                 "        if elapsed < spf {\n"
                 "            std::thread::sleep(spf - elapsed);\n"
                 "        }",
+                "        #[cfg(windows)]\n"
+                "        {\n"
+                "            let _ = elapsed;\n"
+                "            frame_pacer.wait(now, spf);\n"
+                "        }\n"
+                "        #[cfg(not(windows))]\n"
                 "        if elapsed < spf {\n"
-                "            let target = now + spf;\n"
-                "            let remaining = spf - elapsed;\n"
-                "            if remaining > Duration::from_millis(2) {\n"
-                "                std::thread::sleep(remaining - Duration::from_millis(1));\n"
-                "            }\n"
-                "            while time::Instant::now() < target {\n"
-                "                std::hint::spin_loop();\n"
-                "            }\n"
+                "            std::thread::sleep(spf - elapsed);\n"
                 "        }",
             ),
         ],
@@ -410,7 +562,7 @@ def main() -> None:
         "src/ui_session_interface.rs",
         [
             (
-                "        if value != \"custom\" {\n"
+                "        if value != "custom" {\n"
                 "            let custom_fps = *self.lc.read().unwrap().custom_fps.lock().unwrap();\n"
                 "            if custom_fps.unwrap_or(30) != 30 {\n"
                 "                // non custom quality use 30 fps\n"
@@ -418,7 +570,7 @@ def main() -> None:
                 "                self.send(Data::Message(msg));\n"
                 "            }\n"
                 "        }",
-                "        if value != \"custom\" {\n"
+                "        if value != "custom" {\n"
                 "            let custom_fps = *self.lc.read().unwrap().custom_fps.lock().unwrap();\n"
                 "            if custom_fps.is_none() {\n"
                 f"                let msg = self.lc.write().unwrap().set_custom_fps({DEFAULT_FPS}, false);\n"
@@ -434,9 +586,9 @@ def main() -> None:
         "src/flutter.rs",
         [
             (
-                "pub unsafe extern \"C\" fn get_rustdesk_app_name(buffer: *mut u16, length: i32) -> i32 {\n"
+                "pub unsafe extern "C" fn get_rustdesk_app_name(buffer: *mut u16, length: i32) -> i32 {\n"
                 "    let name = crate::platform::wide_string(&crate::get_app_name());",
-                "pub unsafe extern \"C\" fn get_rustdesk_app_name(buffer: *mut u16, length: i32) -> i32 {\n"
+                "pub unsafe extern "C" fn get_rustdesk_app_name(buffer: *mut u16, length: i32) -> i32 {\n"
                 f'    let name = crate::platform::wide_string("{APP_DISPLAY_NAME}");',
             ),
         ],
@@ -609,8 +761,10 @@ def main() -> None:
         ],
     )
 
-    # 9. libs/scrap/src/common/vram.rs & hwcodec.rs: raise NVENC/AMF/QSV CBR rate-control base framerate from 30 -> 60
-    #    (keeps H.264 Level 5.2 compatibility across all GPUs/4K while halving 120-144 FPS bitrate overshoot)
+    # 9. libs/scrap/src/common/vram.rs, hwcodec.rs, codec.rs:
+    #    - vram.rs: align NVENC CBR rate-control framerate to 120 (prevents 4x bitrate burst on WAN at 120-144 FPS)
+    #    - hwcodec.rs: use Quality_Low (maps to NVENC preset=p1 ultra-low-latency like CrossDesk) + DEFAULT_FPS=60
+    #    - codec.rs: enable Windows zero-copy D3D11 GPU VRAM decode & render (allow-d3d-render) by default!
     patch_file(
         "libs/scrap/src/common/vram.rs",
         [
@@ -619,7 +773,7 @@ def main() -> None:
                 "                        framerate: 30,\n"
                 "                        gop,",
                 "                        kbitrate: bitrate as _,\n"
-                "                        framerate: 60,\n"
+                f"                        framerate: {DEFAULT_FPS},\n"
                 "                        gop,",
             ),
         ],
@@ -628,8 +782,317 @@ def main() -> None:
         "libs/scrap/src/common/hwcodec.rs",
         [
             (
-                "pub const DEFAULT_FPS: i32 = 30;",
-                "pub const DEFAULT_FPS: i32 = 60;",
+                "pub const DEFAULT_FPS: i32 = 30;\n"
+                "const DEFAULT_GOP: i32 = i32::MAX;\n"
+                "const DEFAULT_HW_QUALITY: Quality = Quality_Default;",
+                "pub const DEFAULT_FPS: i32 = 60;\n"
+                "const DEFAULT_GOP: i32 = i32::MAX;\n"
+                "const DEFAULT_HW_QUALITY: Quality = Quality_Low;",
+            ),
+        ],
+    )
+    patch_file(
+        "libs/scrap/src/common/codec.rs",
+        [
+            (
+                "pub fn allow_d3d_render() -> bool {\n"
+                "    use base::config::keys::OPTION_ALLOW_D3D_RENDER as OPTION;\n"
+                "    option2bool(OPTION, &hbb_common::config::LocalConfig::get_option(OPTION))\n"
+                "}",
+                "pub fn allow_d3d_render() -> bool {\n"
+                "    use base::config::keys::OPTION_ALLOW_D3D_RENDER as OPTION;\n"
+                '    hbb_common::config::LocalConfig::get_option(OPTION) != "N"\n'
+                "}",
+            ),
+        ],
+    )
+
+    # 9b. libs/scrap/src/dxgi/mod.rs:
+    #     Port CrossDesk's zero-stall DXGI pipeline (screen_capturer_dxgi.cpp):
+    #     - Copy GPU texture -> persistent copy_texture and IMMEDIATELY ReleaseFrame() so DWM 144Hz never stalls
+    #     - Reuse persistent D3D11_USAGE_STAGING texture in ohgodwhat() instead of CreateTexture2D every frame
+    #     - ReleaseFrame() immediately on pointer-only (LastPresentTime == 0) acquires
+    patch_file(
+        "libs/scrap/src/dxgi/mod.rs",
+        [
+            (
+                "#[derive(Clone, Copy, PartialEq)]\n"
+                "enum FrameState {\n"
+                "    Idle,\n"
+                "    Acquired,\n"
+                "    Mapped,\n"
+                "}\n"
+                "\n"
+                "pub struct Capturer {\n"
+                "    device: ComPtr<ID3D11Device>,\n"
+                "    display: Display,\n"
+                "    context: ComPtr<ID3D11DeviceContext>,\n"
+                "    duplication: ComPtr<IDXGIOutputDuplication>,\n"
+                "    fastlane: bool,\n"
+                "    surface: ComPtr<IDXGISurface>,\n"
+                "    texture: ComPtr<ID3D11Texture2D>,\n"
+                "    width: usize,\n"
+                "    height: usize,\n"
+                "    rotated: Vec<u8>,\n"
+                "    gdi_capturer: Option<CapturerGDI>,\n"
+                "    gdi_buffer: Vec<u8>,\n"
+                "    saved_raw_data: Vec<u8>, // for faster compare and copy\n"
+                "    output_texture: bool,\n"
+                "    adapter_desc1: DXGI_ADAPTER_DESC1,\n"
+                "    rotate: Rotate,\n"
+                "    frame_state: FrameState,\n"
+                "    hdr: Option<hdr::HdrToSdr>,\n"
+                "}",
+                "#[derive(Clone, Copy, PartialEq)]\n"
+                "enum FrameState {\n"
+                "    Idle,\n"
+                "    Acquired,\n"
+                "    Mapped,\n"
+                "    MappedStaging,\n"
+                "}\n"
+                "\n"
+                "pub struct Capturer {\n"
+                "    device: ComPtr<ID3D11Device>,\n"
+                "    display: Display,\n"
+                "    context: ComPtr<ID3D11DeviceContext>,\n"
+                "    duplication: ComPtr<IDXGIOutputDuplication>,\n"
+                "    fastlane: bool,\n"
+                "    surface: ComPtr<IDXGISurface>,\n"
+                "    texture: ComPtr<ID3D11Texture2D>,\n"
+                "    copy_texture: ComPtr<ID3D11Texture2D>,\n"
+                "    copy_texture_desc: (u32, u32, u32),\n"
+                "    staging_texture: ComPtr<ID3D11Texture2D>,\n"
+                "    staging_desc: (u32, u32, u32),\n"
+                "    width: usize,\n"
+                "    height: usize,\n"
+                "    rotated: Vec<u8>,\n"
+                "    gdi_capturer: Option<CapturerGDI>,\n"
+                "    gdi_buffer: Vec<u8>,\n"
+                "    saved_raw_data: Vec<u8>, // for faster compare and copy\n"
+                "    output_texture: bool,\n"
+                "    adapter_desc1: DXGI_ADAPTER_DESC1,\n"
+                "    rotate: Rotate,\n"
+                "    frame_state: FrameState,\n"
+                "    hdr: Option<hdr::HdrToSdr>,\n"
+                "}",
+            ),
+            (
+                "            surface: ComPtr(ptr::null_mut()),\n"
+                "            texture: ComPtr(ptr::null_mut()),",
+                "            surface: ComPtr(ptr::null_mut()),\n"
+                "            texture: ComPtr(ptr::null_mut()),\n"
+                "            copy_texture: ComPtr(ptr::null_mut()),\n"
+                "            copy_texture_desc: (0, 0, 0),\n"
+                "            staging_texture: ComPtr(ptr::null_mut()),\n"
+                "            staging_desc: (0, 0, 0),",
+            ),
+            (
+                "        if *info.LastPresentTime.QuadPart() == 0 {\n"
+                "            return Err(std::io::ErrorKind::WouldBlock.into());\n"
+                "        }\n"
+                "\n"
+                "        #[allow(invalid_value)]\n"
+                "        let mut rect = mem::MaybeUninit::uninit().assume_init();\n"
+                "        if self.fastlane {\n"
+                "            wrap_hresult((*self.duplication.0).MapDesktopSurface(&mut rect))?;\n"
+                "            self.frame_state = FrameState::Mapped;\n"
+                "        } else {\n"
+                "            self.surface = ComPtr(self.ohgodwhat(frame.0)?);\n"
+                "            wrap_hresult((*self.surface.0).Map(&mut rect, DXGI_MAP_READ))?;\n"
+                "            self.frame_state = FrameState::Mapped;\n"
+                "        }",
+                "        if *info.LastPresentTime.QuadPart() == 0 {\n"
+                "            drop(frame);\n"
+                "            let _ = self.release_frame();\n"
+                "            return Err(std::io::ErrorKind::WouldBlock.into());\n"
+                "        }\n"
+                "\n"
+                "        #[allow(invalid_value)]\n"
+                "        let mut rect = mem::MaybeUninit::uninit().assume_init();\n"
+                "        if self.fastlane {\n"
+                "            wrap_hresult((*self.duplication.0).MapDesktopSurface(&mut rect))?;\n"
+                "            self.frame_state = FrameState::Mapped;\n"
+                "        } else {\n"
+                "            let surface = self.ohgodwhat(frame.0)?;\n"
+                "            drop(frame);\n"
+                "            let _ = self.release_frame();\n"
+                "            self.surface = ComPtr(surface);\n"
+                "            wrap_hresult((*self.surface.0).Map(&mut rect, DXGI_MAP_READ))?;\n"
+                "            self.frame_state = FrameState::MappedStaging;\n"
+                "        }",
+            ),
+            (
+                "        texture_desc.Usage = D3D11_USAGE_STAGING;\n"
+                "        texture_desc.BindFlags = 0;\n"
+                "        texture_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;\n"
+                "        texture_desc.MiscFlags = 0;\n"
+                "\n"
+                "        let mut readable = ptr::null_mut();\n"
+                "        wrap_hresult((*self.device.0).CreateTexture2D(\n"
+                "            &mut texture_desc,\n"
+                "            ptr::null(),\n"
+                "            &mut readable,\n"
+                "        ))?;\n"
+                "        (*readable).SetEvictionPriority(DXGI_RESOURCE_PRIORITY_MAXIMUM);\n"
+                "        let readable = ComPtr(readable);\n"
+                "\n"
+                "        let mut surface = ptr::null_mut();\n"
+                "        (*readable.0).QueryInterface(\n"
+                "            &IID_IDXGISurface,\n"
+                "            &mut surface as *mut *mut _ as *mut *mut _,\n"
+                "        );\n"
+                "\n"
+                "        (*self.context.0).CopyResource(readable.0 as *mut _, source as *mut _);",
+                "        let key = (texture_desc.Width, texture_desc.Height, texture_desc.Format);\n"
+                "        if self.staging_texture.is_null() || self.staging_desc != key {\n"
+                "            texture_desc.Usage = D3D11_USAGE_STAGING;\n"
+                "            texture_desc.BindFlags = 0;\n"
+                "            texture_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;\n"
+                "            texture_desc.MiscFlags = 0;\n"
+                "            let mut readable = ptr::null_mut();\n"
+                "            wrap_hresult((*self.device.0).CreateTexture2D(\n"
+                "                &mut texture_desc,\n"
+                "                ptr::null(),\n"
+                "                &mut readable,\n"
+                "            ))?;\n"
+                "            (*readable).SetEvictionPriority(DXGI_RESOURCE_PRIORITY_MAXIMUM);\n"
+                "            self.staging_texture = ComPtr(readable);\n"
+                "            self.staging_desc = key;\n"
+                "        }\n"
+                "\n"
+                "        let mut surface = ptr::null_mut();\n"
+                "        (*self.staging_texture.0).QueryInterface(\n"
+                "            &IID_IDXGISurface,\n"
+                "            &mut surface as *mut *mut _ as *mut *mut _,\n"
+                "        );\n"
+                "\n"
+                "        (*self.context.0).CopyResource(self.staging_texture.0 as *mut _, source as *mut _);",
+            ),
+            (
+                "            if info.AccumulatedFrames == 0 || *info.LastPresentTime.QuadPart() == 0 {\n"
+                "                return Err(std::io::ErrorKind::WouldBlock.into());\n"
+                "            }",
+                "            if info.AccumulatedFrames == 0 || *info.LastPresentTime.QuadPart() == 0 {\n"
+                "                drop(frame);\n"
+                "                let _ = self.release_frame();\n"
+                "                return Err(std::io::ErrorKind::WouldBlock.into());\n"
+                "            }",
+            ),
+            (
+                "            Ok((final_texture, rotation))\n"
+                "        }\n"
+                "    }",
+                "            if final_texture == self.texture.0 as *mut c_void && !self.texture.is_null() {\n"
+                "                let mut src_desc: D3D11_TEXTURE2D_DESC = mem::zeroed();\n"
+                "                (*self.texture.0).GetDesc(&mut src_desc);\n"
+                "                let key = (src_desc.Width, src_desc.Height, src_desc.Format);\n"
+                "                if self.copy_texture.is_null() || self.copy_texture_desc != key {\n"
+                "                    let mut copy_desc = src_desc;\n"
+                "                    copy_desc.Usage = D3D11_USAGE_DEFAULT;\n"
+                "                    copy_desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;\n"
+                "                    copy_desc.CPUAccessFlags = 0;\n"
+                "                    copy_desc.MiscFlags = 0;\n"
+                "                    let mut new_tex: *mut ID3D11Texture2D = ptr::null_mut();\n"
+                "                    if wrap_hresult((*self.device.0).CreateTexture2D(\n"
+                "                        &copy_desc,\n"
+                "                        ptr::null(),\n"
+                "                        &mut new_tex,\n"
+                "                    ))\n"
+                "                    .is_ok()\n"
+                "                        && !new_tex.is_null()\n"
+                "                    {\n"
+                "                        self.copy_texture = ComPtr(new_tex);\n"
+                "                        self.copy_texture_desc = key;\n"
+                "                    }\n"
+                "                }\n"
+                "                if !self.copy_texture.is_null() {\n"
+                "                    (*self.context.0).CopyResource(\n"
+                "                        self.copy_texture.0 as *mut _,\n"
+                "                        self.texture.0 as *mut _,\n"
+                "                    );\n"
+                "                    final_texture = self.copy_texture.0 as *mut c_void;\n"
+                "                    drop(frame);\n"
+                "                    self.texture = ComPtr(ptr::null_mut());\n"
+                "                    let _ = self.release_frame();\n"
+                "                }\n"
+                "            } else {\n"
+                "                drop(frame);\n"
+                "                self.texture = ComPtr(ptr::null_mut());\n"
+                "                let _ = self.release_frame();\n"
+                "            }\n"
+                "            Ok((final_texture, rotation))\n"
+                "        }\n"
+                "    }",
+            ),
+            (
+                "            if self.frame_state == FrameState::Mapped {\n"
+                "                let result = if self.fastlane {\n"
+                "                    wrap_hresult((*self.duplication.0).UnMapDesktopSurface())\n"
+                "                } else if !self.surface.is_null() {\n"
+                "                    wrap_hresult((*self.surface.0).Unmap())\n"
+                "                } else {\n"
+                "                    Ok(())\n"
+                "                };\n"
+                "                self.frame_state = FrameState::Acquired;\n"
+                "                if let Err(err) = result {\n"
+                "                    first_error = Some(err);\n"
+                "                }\n"
+                "            }",
+                "            if self.frame_state == FrameState::MappedStaging {\n"
+                "                if !self.surface.is_null() {\n"
+                "                    if let Err(err) = wrap_hresult((*self.surface.0).Unmap()) {\n"
+                "                        first_error = Some(err);\n"
+                "                    }\n"
+                "                }\n"
+                "                self.frame_state = FrameState::Idle;\n"
+                "            }\n"
+                "            if self.frame_state == FrameState::Mapped {\n"
+                "                let result = if self.fastlane {\n"
+                "                    wrap_hresult((*self.duplication.0).UnMapDesktopSurface())\n"
+                "                } else if !self.surface.is_null() {\n"
+                "                    wrap_hresult((*self.surface.0).Unmap())\n"
+                "                } else {\n"
+                "                    Ok(())\n"
+                "                };\n"
+                "                self.frame_state = FrameState::Acquired;\n"
+                "                if let Err(err) = result {\n"
+                "                    first_error = Some(err);\n"
+                "                }\n"
+                "            }",
+            ),
+        ],
+    )
+
+    # 9c. src/server/portable_service.rs: fix 33ms (30 FPS) default timeout & 1ms Windows timer precision
+    patch_file(
+        "src/server/portable_service.rs",
+        [
+            (
+                "    fn run_capture(shmem: Arc<SharedMemory>) {\n"
+                "        let mut c = None;\n"
+                "        let mut last_current_display = usize::MAX;\n"
+                "        let mut last_timeout_ms: i32 = 33;",
+                "    fn run_capture(shmem: Arc<SharedMemory>) {\n"
+                '        #[link(name = "winmm")]\n'
+                '        extern "system" {\n'
+                "            fn timeBeginPeriod(uPeriod: u32) -> u32;\n"
+                "            fn timeEndPeriod(uPeriod: u32) -> u32;\n"
+                "        }\n"
+                "        struct PortableTimerGuard;\n"
+                "        impl Drop for PortableTimerGuard {\n"
+                "            fn drop(&mut self) {\n"
+                "                unsafe {\n"
+                "                    timeEndPeriod(1);\n"
+                "                }\n"
+                "            }\n"
+                "        }\n"
+                "        unsafe {\n"
+                "            timeBeginPeriod(1);\n"
+                "        }\n"
+                "        let _portable_timer_guard = PortableTimerGuard;\n"
+                "        let mut c = None;\n"
+                "        let mut last_current_display = usize::MAX;\n"
+                "        let mut last_timeout_ms: i32 = 8;",
             ),
         ],
     )
