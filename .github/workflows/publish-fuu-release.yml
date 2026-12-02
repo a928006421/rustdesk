@@ -1,0 +1,44 @@
+name: Publish FUU远程 Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "Build workflow Run ID"
+        required: true
+        default: "46859242263"
+      tag_name:
+        description: "Release tag"
+        required: true
+        default: "v1.5.3-fuu"
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download compiled FUU-Remote-Windows-x64 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: FUU-Remote-Windows-x64
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: ./release_files
+
+      - name: Check files and SHA256
+        run: |
+          ls -lh ./release_files
+          sha256sum ./release_files/* > ./release_files/SHA256SUMS.txt
+          cat ./release_files/SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release delete "${{ inputs.tag_name }}" --yes 2>/dev/null || true
+          gh release create "${{ inputs.tag_name }}" ./release_files/* \
+            --title "FUU远程 v1.5.3 (120/144 FPS 定制版)" \
+            --notes "默认锁定自建服务器 1.94.58.52（允许查看和修改，已彻底移除公共服务器），修复 Windows 48 FPS 定时器/运行时瓶颈，默认开启 120 FPS，支持 144 FPS。"
