@@ -37,8 +37,10 @@ jobs:
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           gh release delete "${{ inputs.tag_name }}" --yes 2>/dev/null || true
           gh release create "${{ inputs.tag_name }}" ./release_files/* \
+            --target master \
             --title "FUU远程 v1.5.3 (120/144 FPS 定制版)" \
             --notes "默认锁定自建服务器 1.94.58.52（允许查看和修改，已彻底移除公共服务器），修复 Windows 48 FPS 定时器/运行时瓶颈，默认开启 120 FPS，支持 144 FPS。"
